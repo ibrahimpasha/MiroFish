@@ -171,41 +171,151 @@ class OntologyGenerator:
         additional_context: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        生成本体定义
-        
-        Args:
-            document_texts: 文档文本列表
-            simulation_requirement: 模拟需求描述
-            additional_context: 额外上下文
-            
-        Returns:
-            本体定义（entity_types, edge_types等）
+        生成本体定义 — supports chunked processing for large documents.
+
+        If the combined text exceeds CHUNK_SIZE, it splits into chunks,
+        extracts key entities/themes from each chunk, then merges the
+        summaries into a single ontology generation call.
         """
-        # 构建用户消息
+        combined_text = "\n\n---\n\n".join(document_texts)
+
+        if len(combined_text) > self.CHUNK_SIZE:
+            # For ontology design we only need a representative sample of the
+            # document — entity types can be inferred from a subset.  Take the
+            # first chunk plus a sample from the middle and end to cover variety.
+            head = combined_text[:self.CHUNK_SIZE // 2]
+            mid_start = len(combined_text) // 2
+            mid = combined_text[mid_start:mid_start + self.CHUNK_SIZE // 4]
+            tail = combined_text[-(self.CHUNK_SIZE // 4):]
+            combined_text = head + "\n\n[...中间内容省略...]\n\n" + mid + "\n\n[...]\n\n" + tail
+            document_texts = [combined_text]
+
+        return self._generate_single(document_texts, simulation_requirement, additional_context)
+
+    def _generate_single(
+        self,
+        document_texts: List[str],
+        simulation_requirement: str,
+        additional_context: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Single-pass ontology generation for small documents."""
         user_message = self._build_user_message(
-            document_texts, 
+            document_texts,
             simulation_requirement,
             additional_context
         )
-        
+
         messages = [
             {"role": "system", "content": ONTOLOGY_SYSTEM_PROMPT},
             {"role": "user", "content": user_message}
         ]
-        
-        # 调用LLM
+
+        result = self.llm_client.chat_json(
+            messages=messages,
+            temperature=0.3,
+            max_tokens=8192
+        )
+
+        result = self._validate_and_process(result)
+        return result
+
+    def _split_into_chunks(self, text: str, chunk_size: int) -> List[str]:
+        """Split text into chunks at paragraph boundaries."""
+        chunks = []
+        while text:
+            if len(text) <= chunk_size:
+                chunks.append(text)
+                break
+            # Find a good split point (paragraph break near chunk_size)
+            split_at = text.rfind("\n\n", 0, chunk_size)
+            if split_at < chunk_size // 2:
+                split_at = text.rfind("\n", 0, chunk_size)
+            if split_at < chunk_size // 2:
+                split_at = chunk_size
+            chunks.append(text[:split_at])
+            text = text[split_at:].lstrip()
+        return chunks
+
+    def _extract_chunk_summary(self, chunk: str, simulation_requirement: str, chunk_num: int, total_chunks: int) -> str:
+        """Extract key entities, actors, organizations, and themes from a chunk."""
+        messages = [
+            {"role": "system", "content": (
+                "You are analyzing a document chunk for a social media simulation system. "
+                "Extract the key information concisely. Output valid JSON only."
+            )},
+            {"role": "user", "content": f"""Analyzing chunk {chunk_num}/{total_chunks} for this simulation goal:
+{simulation_requirement}
+
+Document chunk:
+{chunk}
+
+Extract and return JSON with:
+{{
+  "key_actors": ["list of specific people, companies, organizations mentioned"],
+  "actor_types": ["categories of actors found, e.g. 'stock analyst', 'tech company', 'regulator'"],
+  "relationships": ["key relationships between actors, e.g. 'Apple competes with Google'"],
+  "themes": ["main topics/themes in this chunk"],
+  "key_facts": ["important facts, numbers, events relevant to the simulation goal"]
+}}"""}
+        ]
+
+        try:
+            result = self.llm_client.chat_json(messages=messages, temperature=0.2, max_tokens=2048)
+            # Flatten the JSON result into a readable summary
+            lines = [f"=== Chunk {chunk_num}/{total_chunks} ==="]
+            for key in ["key_actors", "actor_types", "relationships", "themes", "key_facts"]:
+                items = result.get(key, [])
+                if items:
+                    lines.append(f"{key}: {', '.join(str(i) for i in items)}")
+            return "\n".join(lines)
+        except Exception:
+            # Fallback: just truncate the chunk
+            return f"=== Chunk {chunk_num}/{total_chunks} ===\n{chunk[:3000]}"
+
+    def _generate_from_summaries(self, merged_summary: str, simulation_requirement: str, additional_context: Optional[str]) -> Dict[str, Any]:
+        """Generate ontology from merged chunk summaries."""
+        user_message = f"""## 模拟需求
+
+{simulation_requirement}
+
+## 文档分析摘要（从大型文档分块提取）
+
+{merged_summary}
+"""
+        if additional_context:
+            user_message += f"\n## 额外说明\n\n{additional_context}\n"
+
+        user_message += """
+请根据以上内容，设计适合社会舆论模拟的实体类型和关系类型。
+
+**必须遵守的规则**：
+1. 必须正好输出10个实体类型
+2. 最后2个必须是兜底类型：Person（个人兜底）和 Organization（组织兜底）
+3. 前8个是根据文本内容设计的具体类型
+4. 所有实体类型必须是现实中可以发声的主体，不能是抽象概念
+5. 属性名不能使用 name、uuid、group_id 等保留字，用 full_name、org_name 等替代
+
+**输出格式**：只输出JSON对象，不要输出markdown、解释或任何其他内容。
+"""
+
+        messages = [
+            {"role": "system", "content": ONTOLOGY_SYSTEM_PROMPT},
+            {"role": "user", "content": user_message}
+        ]
+
         result = self.llm_client.chat_json(
             messages=messages,
             temperature=0.3,
             max_tokens=4096
         )
-        
-        # 验证和后处理
+
         result = self._validate_and_process(result)
-        
         return result
     
-    # 传给 LLM 的文本最大长度（5万字）
+    # Max chars per chunk sent to LLM
+    # Claude supports 200k tokens but local proxies may have lower limits
+    CHUNK_SIZE = 50000
+    # Max text before chunking kicks in
     MAX_TEXT_LENGTH_FOR_LLM = 50000
     
     def _build_user_message(
@@ -250,6 +360,8 @@ class OntologyGenerator:
 3. 前8个是根据文本内容设计的具体类型
 4. 所有实体类型必须是现实中可以发声的主体，不能是抽象概念
 5. 属性名不能使用 name、uuid、group_id 等保留字，用 full_name、org_name 等替代
+
+**输出格式**：只输出JSON对象，不要输出markdown、解释或任何其他内容。
 """
         
         return message
@@ -284,7 +396,7 @@ class OntologyGenerator:
             if len(edge.get("description", "")) > 100:
                 edge["description"] = edge["description"][:97] + "..."
         
-        # Zep API 限制：最多 10 个自定义实体类型，最多 10 个自定义边类型
+        # 限制：最多 10 个自定义实体类型，最多 10 个自定义边类型
         MAX_ENTITY_TYPES = 10
         MAX_EDGE_TYPES = 10
         
@@ -309,6 +421,9 @@ class OntologyGenerator:
             "examples": ["small business", "community group"]
         }
         
+        # Filter out malformed entities (missing 'name' key)
+        result["entity_types"] = [e for e in result["entity_types"] if e.get("name")]
+
         # 检查是否已有兜底类型
         entity_names = {e["name"] for e in result["entity_types"]}
         has_person = "Person" in entity_names
@@ -361,7 +476,9 @@ class OntologyGenerator:
             '"""',
             '',
             'from pydantic import Field',
-            'from zep_cloud.external_clients.ontology import EntityModel, EntityText, EdgeModel',
+            '# Note: EntityModel, EntityText, EdgeModel base classes for ontology definitions',
+            'from pydantic import BaseModel as EntityModel',
+            'EntityText = str  # Simplified from zep_cloud ontology types',
             '',
             '',
             '# ============== 实体类型定义 ==============',

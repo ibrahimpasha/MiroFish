@@ -46,8 +46,8 @@ class Project:
     
     # 配置
     simulation_requirement: Optional[str] = None
-    chunk_size: int = 500
-    chunk_overlap: int = 50
+    chunk_size: int = 100000
+    chunk_overlap: int = 500
     
     # 错误信息
     error: Optional[str] = None
